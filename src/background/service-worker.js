@@ -56,11 +56,11 @@ function broadcastPremiumUpdate() {
 
 var LICENSE_API_BASE = 'https://api.artistscompany.net/v1/licenses';
 var PREMIUM_INSTANCE_ID_KEY = 'premium_instance_id_v1';
-var ALLOWED_PRODUCT_SLUGS = {
-  ac_game_asset_auto_redeemer_monthly: true,
-  ac_game_asset_auto_redeemer_onetime: true,
-  legacy_ls: true
-};
+var ALLOWED_PRODUCT_SLUGS = new Set([
+  'ac_game_asset_auto_redeemer_monthly',
+  'ac_game_asset_auto_redeemer_onetime',
+  'legacy_ls'
+]);
 
 async function getOrCreateInstanceId() {
   var stored = await chrome.storage.local.get(PREMIUM_INSTANCE_ID_KEY);
@@ -131,7 +131,13 @@ async function handlePremiumCheck(payload) {
       return { success: true, isPremium: false };
     }
 
-    if (typeof data.product_slug === 'string' && !ALLOWED_PRODUCT_SLUGS[data.product_slug]) {
+    var productSlug = typeof data.product_slug === 'string' ? data.product_slug.trim() : '';
+    var licenseStatus = typeof data.status === 'string' ? data.status.trim() : '';
+    if (
+      !productSlug ||
+      !ALLOWED_PRODUCT_SLUGS.has(productSlug) ||
+      (licenseStatus !== 'active' && licenseStatus !== 'trialing')
+    ) {
       try {
         await fetch(LICENSE_API_BASE + '/deactivate', {
           method: 'POST',
@@ -203,14 +209,19 @@ async function handlePremiumGet() {
   return { success: true, isPremium: undefined };
 }
 
-function handlePremiumClear(email) {
-  var key = '' + STORAGE_KEY_PREFIX + email;
-  chrome.storage.local.get(key, function(data) {
-    if (data[key]) {
-      var upd = Object.assign({}, data[key], { attempts: [] });
-      chrome.storage.local.set({ [key]: upd });
-    }
-  });
+async function handlePremiumClear(email) {
+  var cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return;
+  var key = '' + STORAGE_KEY_PREFIX + cleanEmail;
+  var data = await chrome.storage.local.get(key);
+  var existing = data[key];
+  if (!existing || typeof existing !== 'object') return;
+  var unsigned = Object.assign({}, existing, { attempts: [] });
+  delete unsigned.signature;
+  var sorted = toSortedObject(unsigned);
+  var secret = await getPremiumSecret();
+  var signature = await premiumHmacSign(secret, JSON.stringify(sorted));
+  await chrome.storage.local.set({ [key]: Object.assign({}, sorted, { signature: signature }) });
 }
 
 chrome.runtime.onInstalled.addListener(function(details) {
@@ -550,9 +561,10 @@ chrome.runtime.onMessage.addListener(function(message, sender, sendResponse) {
   }
 
   if (message.type === 'CLEAR_ATTEMPTS') {
-    handlePremiumClear((message.payload || {}).email);
-    sendResponse({ success: true });
-    return false;
+    handlePremiumClear((message.payload || {}).email)
+      .then(function() { sendResponse({ success: true }); })
+      .catch(function() { sendResponse({ success: false }); });
+    return true;
   }
 
   if (message.type === 'OPEN_PREMIUM_MODAL') {

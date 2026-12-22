@@ -187,7 +187,6 @@
     if (email && !isValidEmail(email)) return showPremiumStatus('error', t('premium_error_email'));
     var identity = email || ('lic:' + code.toLowerCase().slice(0, 8));
     if (!checkRateLimit(identity)) return showPremiumStatus('error', t('premium_error_rate_limit'));
-    incrementAttempts(identity);
 
     try {
       var result = await chrome.runtime.sendMessage({
@@ -196,10 +195,12 @@
       });
 
       if (result && result.success && result.isPremium) {
+        delete inMemoryAttempts[identity];
         showPremiumStatus('success', t('premium_status_granted'));
         applyPremiumGating(true);
         setTimeout(closePremiumModal, 1500);
       } else if (result && result.success && !result.isPremium) {
+        incrementAttempts(identity);
         showPremiumStatus('info', t('premium_status_not_verified_check'));
       } else {
         showPremiumStatus('error', (result && result.error) || t('premium_error_verify'));

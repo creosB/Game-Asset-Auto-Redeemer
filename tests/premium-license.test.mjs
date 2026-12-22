@@ -234,3 +234,53 @@ test('keeps paid user premium even when failed or tampered records appear first 
   assert.deepEqual(status, { success: true, isPremium: true });
   assert.equal(store[`${STORAGE_KEY_PREFIX}b-tampered@example.com`], undefined);
 });
+
+test('CLEAR_ATTEMPTS re-signs stored HMAC record so paid user stays premium', async () => {
+  reset();
+  fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      product_slug: 'ac_game_asset_auto_redeemer_onetime',
+      status: 'active',
+    }),
+  });
+  await sendMessage({
+    type: 'CHECK_PREMIUM_STATUS',
+    payload: { email: 'clear@example.com', code: AC_KEY },
+  });
+
+  const clearRes = await sendMessage({
+    type: 'CLEAR_ATTEMPTS',
+    payload: { email: 'clear@example.com' },
+  });
+  assert.equal(clearRes.success, true);
+
+  const status = await sendMessage({ type: 'GET_PREMIUM_STATUS' });
+  assert.deepEqual(status, { success: true, isPremium: true });
+});
+
+test('fails closed and deactivates when product_slug is missing or status is inactive', async () => {
+  for (const badBody of [
+    { ok: true, status: 'active' },
+    { ok: true, product_slug: 'ac_game_asset_auto_redeemer_monthly', status: 'paused' },
+  ]) {
+    reset();
+    let deactivated = false;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/deactivate')) {
+        deactivated = true;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => badBody };
+    };
+    const check = await sendMessage({
+      type: 'CHECK_PREMIUM_STATUS',
+      payload: { email: 'bad@example.com', code: AC_KEY },
+    });
+    assert.equal(check.success, false);
+    assert.equal(check.isPremium, false);
+    assert.equal(deactivated, true);
+  }
+});

@@ -132,11 +132,13 @@ async function handlePremiumCheck(payload) {
     }
 
     if (typeof data.product_slug === 'string' && !ALLOWED_PRODUCT_SLUGS[data.product_slug]) {
-      fetch(LICENSE_API_BASE + '/deactivate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ license_key: code, instance_id: instanceId })
-      }).catch(function() {});
+      try {
+        await fetch(LICENSE_API_BASE + '/deactivate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ license_key: code, instance_id: instanceId })
+        });
+      } catch (_) {}
       return { success: false, isPremium: false, error: 'This license belongs to a different product' };
     }
 
@@ -162,27 +164,41 @@ async function handlePremiumCheck(payload) {
 
 async function handlePremiumGet() {
   var all = await chrome.storage.local.get(null);
+  var tampered = [];
+  var validRecords = 0;
+  var isPremium = false;
+  var secret = null;
+
   for (var k in all) {
-    if (k.indexOf(STORAGE_KEY_PREFIX) === 0) {
-      var stored = all[k];
-      if (stored && stored.signature) {
-        var signature = stored.signature;
-        var toVerify = Object.assign({}, stored);
-        delete toVerify.signature;
-        var sorted = toSortedObject(toVerify);
-        var secret = await getPremiumSecret();
-        var expected = await premiumHmacSign(secret, JSON.stringify(sorted));
-        if (expected === signature) {
-          return { success: true, isPremium: !!stored.isPremium };
-        } else {
-          await chrome.storage.local.remove(k);
-          return { success: false, error: chrome.i18n.getMessage('premium_error_integrity') || 'Data integrity check failed' };
-        }
-      } else if (stored) {
-        await chrome.storage.local.remove(k);
-        return { success: false, error: chrome.i18n.getMessage('premium_error_integrity') || 'Data integrity check failed' };
-      }
+    if (k.indexOf(STORAGE_KEY_PREFIX) !== 0) continue;
+    var stored = all[k];
+    if (!stored || typeof stored !== 'object' || !stored.signature) {
+      tampered.push(k);
+      continue;
     }
+    var signature = stored.signature;
+    var toVerify = Object.assign({}, stored);
+    delete toVerify.signature;
+    var sorted = toSortedObject(toVerify);
+    if (!secret) secret = await getPremiumSecret();
+    var expected = await premiumHmacSign(secret, JSON.stringify(sorted));
+    if (expected !== signature) {
+      tampered.push(k);
+      continue;
+    }
+    validRecords += 1;
+    if (stored.isPremium === true) {
+      isPremium = true;
+    }
+  }
+
+  if (tampered.length > 0) {
+    await chrome.storage.local.remove(tampered);
+  }
+  if (isPremium) return { success: true, isPremium: true };
+  if (validRecords > 0) return { success: true, isPremium: false };
+  if (tampered.length > 0) {
+    return { success: false, error: chrome.i18n.getMessage('premium_error_integrity') || 'Data integrity check failed' };
   }
   return { success: true, isPremium: undefined };
 }

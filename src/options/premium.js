@@ -19,8 +19,23 @@
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   }
 
+  var AC_KEY_RE = /AC-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{6}/i;
+  var AC_KEY_EXACT = /^AC-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{6}$/i;
+  var UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+  var UUID_EXACT = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+  function extractLicenseKey(raw) {
+    var cleaned = String(raw || '').replace(/[\u200b-\u200d\ufeff]/g, '');
+    var trimmed = cleaned.trim();
+    if (AC_KEY_EXACT.test(trimmed) || UUID_EXACT.test(trimmed)) return trimmed.toUpperCase();
+    var ac = cleaned.match(AC_KEY_RE);
+    if (ac) return ac[0].toUpperCase();
+    var uuid = cleaned.match(UUID_RE);
+    return uuid ? uuid[0].toUpperCase() : '';
+  }
+
   function isValidCode(code) {
-    return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(code);
+    return extractLicenseKey(code).length > 0;
   }
 
   function checkRateLimit(email) {
@@ -81,7 +96,7 @@
     document.getElementById('premium-modal-backdrop').addEventListener('click', closePremiumModal);
     document.getElementById('premium-close-btn').addEventListener('click', closePremiumModal);
     document.getElementById('premium-buy-btn').addEventListener('click', function() {
-      window.open('https://artistscompany.lemonsqueezy.com/checkout/buy/3ab2bd0f-c364-4ebd-afaf-8bd3065ab6ee', '_blank');
+      window.open('https://api.artistscompany.net/v1/buy/ac_game_asset_auto_redeemer_onetime?src=game_asset_redeemer', '_blank');
     });
     document.getElementById('premium-verify-btn').addEventListener('click', handlePremiumVerify);
 
@@ -165,14 +180,14 @@
   }
 
   async function handlePremiumVerify() {
-    var email = (document.getElementById('premium-email').value || '').trim();
-    var code = (document.getElementById('premium-code').value || '').trim();
+    var email = (document.getElementById('premium-email').value || '').trim().toLowerCase();
+    var code = extractLicenseKey(document.getElementById('premium-code').value || '');
 
-    if (!email || !code) return showPremiumStatus('error', t('premium_error_required'));
-    if (!isValidEmail(email)) return showPremiumStatus('error', t('premium_error_email'));
-    if (!isValidCode(code)) return showPremiumStatus('error', t('premium_error_code'));
-    if (!checkRateLimit(email)) return showPremiumStatus('error', t('premium_error_rate_limit'));
-    incrementAttempts(email);
+    if (!code) return showPremiumStatus('error', t('premium_error_code'));
+    if (email && !isValidEmail(email)) return showPremiumStatus('error', t('premium_error_email'));
+    var identity = email || ('lic:' + code.toLowerCase().slice(0, 8));
+    if (!checkRateLimit(identity)) return showPremiumStatus('error', t('premium_error_rate_limit'));
+    incrementAttempts(identity);
 
     try {
       var result = await chrome.runtime.sendMessage({

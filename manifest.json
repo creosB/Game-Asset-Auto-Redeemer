@@ -27,7 +27,7 @@
   "host_permissions": [
     "https://www.fab.com/*",
     "https://assetstore.unity.com/*",
-    "https://api.lemonsqueezy.com/*"
+    "https://api.artistscompany.net/*"
   ],
   "optional_host_permissions": [
     "https://superhivemarket.com/*",

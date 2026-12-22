@@ -1,6 +1,6 @@
 import { fetchWeeklyAsset } from './unity-weekly-asset.js';
 import { fetchMonthlyFree, autoCheck, markAssetClaimed, isAssetClaimed, getUnclaimedAssets } from './fab-monthly-free.js';
-import { STORAGE_KEY_PREFIX, MAX_ATTEMPTS, ATTEMPT_WINDOW_MS, isValidEmail, isValidCode, toSortedObject } from '../premium/premium-shared.js';
+import { STORAGE_KEY_PREFIX, MAX_ATTEMPTS, ATTEMPT_WINDOW_MS, extractLicenseKey, isValidEmail, isValidCode, toSortedObject } from '../premium/premium-shared.js';
 
 var activeTabs = new Map();
 var claimTabs = new Map();
@@ -54,16 +54,36 @@ function broadcastPremiumUpdate() {
   });
 }
 
-// ── Premium: Validate via LemonSqueezy API ─────────────────────
-async function handlePremiumCheck(payload) {
-  var email = payload.email;
-  var code = payload.code;
+var LICENSE_API_BASE = 'https://api.artistscompany.net/v1/licenses';
+var PREMIUM_INSTANCE_ID_KEY = 'premium_instance_id_v1';
+var ALLOWED_PRODUCT_SLUGS = {
+  ac_game_asset_auto_redeemer_monthly: true,
+  ac_game_asset_auto_redeemer_onetime: true,
+  legacy_ls: true
+};
 
-  if (!email || !code) return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_missing') || 'Missing email or code' };
-  if (!isValidEmail(email)) return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_invalid_email') || 'Invalid email' };
+async function getOrCreateInstanceId() {
+  var stored = await chrome.storage.local.get(PREMIUM_INSTANCE_ID_KEY);
+  if (typeof stored[PREMIUM_INSTANCE_ID_KEY] === 'string' && stored[PREMIUM_INSTANCE_ID_KEY]) {
+    return stored[PREMIUM_INSTANCE_ID_KEY];
+  }
+  var id = typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : Date.now() + '-' + Math.random().toString(16).slice(2);
+  await chrome.storage.local.set({ [PREMIUM_INSTANCE_ID_KEY]: id });
+  return id;
+}
+
+async function handlePremiumCheck(payload) {
+  var email = String(payload.email || '').trim().toLowerCase();
+  var code = extractLicenseKey(payload.code || '');
+
+  if (!code) return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_invalid_key') || 'Invalid license key format' };
+  if (email && !isValidEmail(email)) return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_invalid_email') || 'Invalid email' };
   if (!isValidCode(code)) return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_invalid_key') || 'Invalid license key format' };
 
-  var key = '' + STORAGE_KEY_PREFIX + email;
+  var identity = email || ('lic:' + code.toLowerCase().slice(0, 8));
+  var key = '' + STORAGE_KEY_PREFIX + identity;
   var storedData = await chrome.storage.local.get(key);
   var existing = storedData[key] || {};
   var attempts = Array.isArray(existing.attempts) ? existing.attempts : [];
@@ -75,25 +95,34 @@ async function handlePremiumCheck(payload) {
   }
 
   try {
-    var resp = await fetch('https://api.lemonsqueezy.com/v1/licenses/validate', {
+    var instanceId = await getOrCreateInstanceId();
+    var resp = await fetch(LICENSE_API_BASE + '/activate', {
       method: 'POST',
       headers: {
         'Accept': 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded'
+        'Content-Type': 'application/json'
       },
-      body: new URLSearchParams({ license_key: code })
+      body: JSON.stringify({
+        license_key: code,
+        instance_id: instanceId,
+        instance_label: 'Game Asset Auto Redeemer'
+      })
     });
 
-    if (!resp.ok) {
+    if (resp.status === 429 || resp.status >= 500) {
       return { success: false, isPremium: false, error: chrome.i18n.getMessage('error_network') || 'Network error' };
     }
-    var data = await resp.json();
-    if (!data || typeof data.valid !== 'boolean') {
+    var data = await resp.json().catch(function() { return null; });
+    if (!data) {
       return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_api_response') || 'Unexpected API response' };
     }
 
-    if (!data.valid) {
-      var baseData = { isPremium: false, email: email, lastChecked: now, checkPeriodDays: existing.checkPeriodDays || 7, attempts: recent.concat([now]) };
+    if (data.error === 'seat_limit_reached') {
+      return { success: false, isPremium: false, error: 'Device limit reached (up to 3 devices)' };
+    }
+
+    if (!resp.ok || data.ok !== true) {
+      var baseData = { isPremium: false, email: identity, lastChecked: now, checkPeriodDays: existing.checkPeriodDays || 7, attempts: recent.concat([now]) };
       var sortedData = toSortedObject(baseData);
       var secret = await getPremiumSecret();
       var signature = await premiumHmacSign(secret, JSON.stringify(sortedData));
@@ -102,19 +131,24 @@ async function handlePremiumCheck(payload) {
       return { success: true, isPremium: false };
     }
 
-    if (data.meta && data.meta.customer_email && data.meta.customer_email.toLowerCase() !== email.toLowerCase()) {
-      return { success: false, isPremium: false, error: chrome.i18n.getMessage('premium_error_mismatch') || 'Email and license key mismatch' };
+    if (typeof data.product_slug === 'string' && !ALLOWED_PRODUCT_SLUGS[data.product_slug]) {
+      fetch(LICENSE_API_BASE + '/deactivate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ license_key: code, instance_id: instanceId })
+      }).catch(function() {});
+      return { success: false, isPremium: false, error: 'This license belongs to a different product' };
     }
 
     var checkPeriodDays = 7;
-    if (data.license_key && data.license_key.expires_at) {
-      var exp = Date.parse(data.license_key.expires_at);
+    if (data.current_period_end) {
+      var exp = Date.parse(data.current_period_end);
       if (!isNaN(exp) && exp > now) {
         checkPeriodDays = Math.ceil((exp - now) / (24 * 60 * 60 * 1000));
       }
     }
 
-    var successBase = { isPremium: true, email: email, lastChecked: now, checkPeriodDays: checkPeriodDays, attempts: recent.concat([now]) };
+    var successBase = { isPremium: true, email: identity, lastChecked: now, checkPeriodDays: checkPeriodDays, attempts: [] };
     var successSorted = toSortedObject(successBase);
     var successSecret = await getPremiumSecret();
     var successSignature = await premiumHmacSign(successSecret, JSON.stringify(successSorted));
